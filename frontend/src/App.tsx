@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { AgentTimeline, type AgentCard } from "./components/AgentTimeline";
 import { ReportPanel, type FinalReport } from "./components/ReportPanel";
 
-const API_BASE = "http://127.0.0.1:8000";
+const API_BASE = import.meta.env.VITE_API_BASE_URL ?? "http://127.0.0.1:8000";
 const SAMPLE_TEXT =
   "震驚！某知名醫師證實每天喝檸檬水可以完全預防癌症，醫院都不敢告訴你，快轉給家人！";
 
@@ -49,11 +49,18 @@ export default function App() {
     setReport(null);
     setAgents(initialAgents);
 
-    const response = await fetch(`${API_BASE}/api/analyze`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text }),
-    });
+    let response: Response;
+    try {
+      response = await fetch(`${API_BASE}/api/analyze`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text }),
+      });
+    } catch {
+      setLoading(false);
+      setError("無法連到後端 API，請確認 FastAPI 服務是否在 http://127.0.0.1:8000 執行。");
+      return;
+    }
 
     if (!response.ok) {
       setLoading(false);
@@ -95,7 +102,13 @@ export default function App() {
     });
 
     source.addEventListener("error", (event) => {
-      const parsed = JSON.parse((event as MessageEvent).data) as SsePayload;
+      if (!("data" in event) || typeof event.data !== "string" || !event.data) {
+        setLoading(false);
+        setError("分析串流連線中斷，請確認後端服務仍在執行。");
+        source.close();
+        return;
+      }
+      const parsed = JSON.parse(event.data) as SsePayload;
       setLoading(false);
       setError(parsed.data.message ?? "分析失敗。");
       source.close();

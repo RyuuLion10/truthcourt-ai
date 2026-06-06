@@ -3,8 +3,12 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from datetime import datetime
+from time import perf_counter
 from uuid import uuid4
 
+from langsmith import traceable, tracing_context
+
+from .config import settings
 from .models import AgentCard, AgentStatus, JobSnapshot, SseEnvelope
 from .workflow import build_agent_cards, build_workflow
 
@@ -43,9 +47,11 @@ class JobManager:
         snapshot = self.jobs[job_id]
         snapshot.status = "running"
         loop = asyncio.get_running_loop()
+        agent_started_at: dict[str, float] = {}
 
         async def emit_start(agent_key: str) -> None:
             card = next(card for card in snapshot.agents if card.key == agent_key)
+            agent_started_at[agent_key] = perf_counter()
             self._set_agent_status(snapshot.agents, agent_key, AgentStatus.RUNNING, card.description)
             await self._publish(
                 job_id,
@@ -56,7 +62,9 @@ class JobManager:
         async def emit_result(agent_key: str, status: str, payload: dict) -> None:
             card = next(card for card in snapshot.agents if card.key == agent_key)
             mapped_status = AgentStatus.FLAGGED if status == "flagged" else AgentStatus.DONE
-            self._set_agent_status(snapshot.agents, agent_key, mapped_status, card.description)
+            elapsed = perf_counter() - agent_started_at.get(agent_key, perf_counter())
+            summary = f"{card.description}，耗時 {elapsed:.1f} 秒"
+            self._set_agent_status(snapshot.agents, agent_key, mapped_status, summary)
             await self._publish(
                 job_id,
                 "agent_result",
@@ -70,9 +78,25 @@ class JobManager:
             asyncio.run_coroutine_threadsafe(emit_result(agent_key, status, payload), loop)
 
         workflow = build_workflow(emit_start_sync, emit_result_sync)
+
+        @traceable(
+            name="TruthCourt Analyze Job",
+            run_type="chain",
+            metadata={"app": "truthcourt-ai"},
+            tags=["truthcourt", "analysis"],
+        )
+        def invoke_workflow(job_input: dict) -> dict:
+            return workflow.invoke(job_input)
+
         try:
             await self._publish(job_id, "progress", {"status": snapshot.status, "agents": [item.model_dump() for item in snapshot.agents]})
-            result = await asyncio.to_thread(workflow.invoke, {"input_text": text})
+            with tracing_context(
+                enabled=settings.langsmith_tracing and bool(settings.langsmith_api_key),
+                project_name=settings.langsmith_project,
+                metadata={"job_id": job_id, "entrypoint": "api.analyze"},
+                tags=["truthcourt", "langgraph"],
+            ):
+                result = await asyncio.to_thread(invoke_workflow, {"input_text": text})
             snapshot.report = result["report"]
             snapshot.status = "completed"
             await self._publish(job_id, "final_report", {"report": snapshot.report.model_dump(mode="json")})
